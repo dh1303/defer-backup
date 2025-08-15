@@ -44,6 +44,124 @@
 
 #include <stdbool.h>              // bool
 
+// 수정
+static inline int
+_DeferFrame_IsSafe(_PyInterpreterFrame *frame) {
+    int safe = 1;
+
+    if (frame == NULL) {
+        printf("[DeferFrame_IsSafe] frame == NULL\n");
+        safe = 0;
+    }
+
+    if ((uintptr_t)frame < 0x1000) {
+        fprintf(stderr, "[DeferFrame_IsSafe] frame address suspiciously low: %p\n", frame);
+        return 0;
+    }
+
+    else {
+
+        if (frame->f_defer_count <= 0) {
+            return 0;
+        }
+
+        if (frame->f_defer_stack == NULL) {
+            printf("no_defer_stack\n");
+            return 0;
+        }
+
+        if (!PyObject_TypeCheck(frame->f_defer_stack, &PyList_Type)) {
+            fprintf(stderr, "[ERROR] f_defer_stack corrupted: type = %s\n",
+                    frame->f_defer_stack ? Py_TYPE(frame->f_defer_stack)->tp_name : "NULL");
+            return 0;
+        }
+
+        if (!PyObject_IsInstance((PyObject *)frame->f_defer_stack, (PyObject *)&PyList_Type)) {
+            fprintf(stderr, "[DeferFrame_IsSafe] f_defer_stack is not a list: %p\n", frame->f_defer_stack);
+            return 0;
+        }
+        
+        if (!PyObject_TypeCheck(frame->f_defer_stack, &PyList_Type)) {
+            fprintf(stderr, "[defer_stack] invalid PyObject type\n");
+            return 0;
+        }
+
+        if (frame->f_globals == NULL) {
+            printf("[DeferFrame_IsSafe] frame->f_globals == NULL\n");
+            safe = 0;
+        }
+        if (frame->f_defer_stack == NULL) {
+            printf("[DeferFrame_IsSafe] frame->f_defer_stack == NULL\n");
+            safe = 0;
+        }
+        else {
+            if (!PyList_Check(frame->f_defer_stack)) {
+                printf("[DeferFrame_IsSafe] frame->f_defer_stack is not a list\n");
+                safe = 0;
+            }
+            else if (PyList_Size(frame->f_defer_stack) <= 0) {
+                printf("[DeferFrame_IsSafe] frame->f_defer_stack is an empty list\n");
+                safe = 0;
+            }
+        }
+    }
+
+    return safe;
+}
+
+static inline void
+Run_Defer(_PyInterpreterFrame *frame, PyObject *locals) {
+    while (frame->f_defer_count-- > 0) {
+        PyObject *item = PyList_GET_ITEM(frame->f_defer_stack, frame->f_defer_count); // borrowed ref
+        if (!PyTuple_Check(item) || PyTuple_GET_SIZE(item) != 2) {
+            continue;
+        }
+        PyObject *code = PyTuple_GET_ITEM(item, 0);
+
+        PyObject *args_dict = PyTuple_GET_ITEM(item, 1);
+        
+        PyThreadState *ts = PyThreadState_GET();
+        _PyDeferFrame *defer_frame = PyMem_New(_PyDeferFrame, 1);
+        defer_frame->previous = ts->defer_frame;
+        defer_frame->arguments = args_dict;
+        
+        ts->defer_frame = defer_frame;
+        
+        PyObject *result = PyEval_EvalCode(code, frame->f_globals, locals);
+
+        ts->defer_frame = defer_frame->previous;
+
+        PyMem_Free(defer_frame);
+
+        if (!result && PyErr_Occurred()) {
+            // 예외가 발생했으니 여기서 처리하거나 저장하고 break하거나 해야 함
+            PyErr_Print();  // (예외 내용을 출력하고)
+            PyErr_Clear();
+            continue;       // 다음 defer로 넘어가기
+        }
+
+        Py_XDECREF(result);
+    }
+}
+
+void
+CodeEval_Defer(_PyInterpreterFrame *frame) {
+    if (_DeferFrame_IsSafe(frame)) {
+        PyObject *locals = _PyFrame_GetLocals(frame);
+
+        PyObject *ptype, *pvalue, *ptraceback;
+        PyErr_Fetch(&ptype, &pvalue, &ptraceback);
+        
+        Run_Defer(frame, locals);
+
+        PyErr_Restore(ptype, pvalue, ptraceback);
+
+        Py_XDECREF(locals);
+        
+        Py_CLEAR(frame->f_defer_stack); // 다 끝나면 스택 비움
+    }
+}
+
 #ifdef Py_DEBUG
    /* For debugging the interpreter: */
 #  define LLTRACE  1      /* Low-level trace feature */
@@ -942,6 +1060,7 @@ exit_unwind:
     assert(_PyErr_Occurred(tstate));
     _Py_LeaveRecursiveCallPy(tstate);
     assert(frame != &entry_frame);
+    CodeEval_Defer(frame);
     // GH-99729: We need to unlink the frame *before* clearing it:
     _PyInterpreterFrame *dying = frame;
     frame = tstate->current_frame = dying->previous;

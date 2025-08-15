@@ -139,6 +139,172 @@ dummy_func(
     switch (opcode) {
 
 // BEGIN BYTECODES //
+
+// 수정
+// DEFER_START
+
+        inst(DEFER_PUSH, (value1, value2 -- )) {
+            // printf("defer_push start\n");
+
+            if (frame->f_defer_stack == NULL) {
+                frame->f_defer_stack = PyList_New(0);
+            }
+            
+            PyObject *item = PyTuple_Pack(2, value2, value1);
+            if (item == NULL || PyList_Append(frame->f_defer_stack, item) < 0) {
+                Py_XDECREF(item);
+                DECREF_INPUTS();
+                ERROR_NO_POP();
+            }
+            frame->f_defer_count++;
+            
+            Py_DECREF(item);
+            DECREF_INPUTS();
+        }
+
+        inst(DEFER_CLEAN, (--)) {
+            CodeEval_Defer(frame);
+        }
+
+        inst(LOAD_DEFER, (-- v)) {
+            PyThreadState *ts = PyThreadState_GET();
+            _PyDeferFrame *defer_frame = ts->defer_frame;
+            if (defer_frame == NULL){
+                ERROR_NO_POP();
+            }
+            PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
+            
+            while (true) {
+                PyObject *args_dict = defer_frame->arguments;
+                if (PyDict_GetItemRef(args_dict, name, &v) < 0){
+                    ERROR_NO_POP();
+                }
+                if (v != NULL){
+                    break;
+                }
+                if (defer_frame->previous == NULL){
+                    break;
+                }
+                defer_frame = defer_frame->previous;
+            }
+            if (v == NULL){
+                if (PyMapping_GetOptionalItem(LOCALS(), name, &v) < 0) {
+                    ERROR_NO_POP();
+                }
+                if (v == NULL) {
+                    if (PyDict_GetItemRef(GLOBALS(), name, &v) < 0) {
+                        ERROR_NO_POP();
+                    }
+                    if (v == NULL) {
+                        if (PyMapping_GetOptionalItem(BUILTINS(), name, &v) < 0) {
+                            ERROR_NO_POP();
+                        }
+                        if (v == NULL) {
+                            _PyEval_FormatExcCheckArg(tstate, PyExc_NameError,NAME_ERROR_MSG, name);
+                            ERROR_NO_POP();
+                        }
+                    }
+                }
+            }
+        }
+        
+        inst(STORE_DEFER, (v -- )) {
+            PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
+            int err;
+
+            PyThreadState *ts = PyThreadState_GET();
+            _PyDeferFrame *defer_frame = ts->defer_frame;
+            if (defer_frame == NULL){
+                DECREF_INPUTS();
+                ERROR_IF(true, error);
+            }
+            
+            while (true) {
+                PyObject *args_dict = defer_frame->arguments;
+                err = PyDict_Contains(args_dict, name);
+                if (err == -1){
+                    DECREF_INPUTS();
+                    ERROR_IF(true, error);
+                } else if (err == 1){
+                    err = PyDict_SetItem(args_dict, name, v);
+                    if (err != 0) {
+                        DECREF_INPUTS();
+                        ERROR_IF(true, error);
+                    }
+                    err = 1;
+                    break;
+                } else {
+                    if (defer_frame->previous == NULL){
+                        break;
+                    }
+                    defer_frame = defer_frame->previous;
+                } 
+            }
+            if (err == 0) {
+                PyObject *ns = LOCALS();
+                if (ns == NULL) {
+                    _PyErr_Format(tstate, PyExc_SystemError, "no locals found when storing %R", name);
+                    DECREF_INPUTS();
+                    ERROR_IF(true, error);
+                }
+                if (PyDict_CheckExact(ns))
+                    err = PyDict_SetItem(ns, name, v);
+                else
+                    err = PyObject_SetItem(ns, name, v);
+                DECREF_INPUTS();
+                ERROR_IF(err, error);
+            }
+        }
+
+        inst(DELETE_DEFER, (--)) {
+            PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
+            int err;
+
+            PyThreadState *ts = PyThreadState_GET();
+            _PyDeferFrame *defer_frame = ts->defer_frame;
+            if (defer_frame == NULL){
+                ERROR_NO_POP();
+            }
+            
+            while (true) {
+                PyObject *args_dict = defer_frame->arguments;
+                err = PyDict_Contains(args_dict, name);
+                if (err == -1){
+                    ERROR_NO_POP();
+                } else if (err == 1){
+                    err = PyObject_DelItem(args_dict, name);
+                    if (err != 0) {
+                        ERROR_NO_POP();
+                    }
+                    break;
+                } else {
+                    if (defer_frame->previous == NULL){
+                        break;
+                    }
+                    defer_frame = defer_frame->previous;
+                } 
+            }
+            if (err == 0) {
+                PyObject *ns = LOCALS();
+                if (ns == NULL) {
+                    _PyErr_Format(tstate, PyExc_SystemError,
+                                "no locals when deleting %R", name);
+                    ERROR_NO_POP();
+                }
+                err = PyObject_DelItem(ns, name);
+                
+                // Can't use ERROR_IF here.
+                if (err != 0) {
+                    _PyEval_FormatExcCheckArg(tstate, PyExc_NameError,
+                                            NAME_ERROR_MSG,
+                                            name);
+                    ERROR_NO_POP();
+                }
+            }
+        }
+
+// DEFER_END
+
         pure inst(NOP, (--)) {
         }
 
@@ -1832,6 +1998,9 @@ dummy_func(
         };
 
         inst(LOAD_SUPER_ATTR_ATTR, (unused/1, global_super, class, self -- attr, unused if (0))) {
+            // 수정
+            // fprintf(stderr, "ASSERT FAIL: opcode=%d, oparg=%d\n", opcode, oparg);
+            // fprintf(stderr, "OpName: %s\n", _PyOpcode_OpName[opcode]);
             assert(!(oparg & 1));
             DEOPT_IF(global_super != (PyObject *)&PySuper_Type);
             DEOPT_IF(!PyType_Check(class));

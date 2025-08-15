@@ -2465,6 +2465,41 @@
             DISPATCH();
         }
 
+        TARGET(DEFER_CLEAN) {
+            frame->instr_ptr = next_instr;
+            next_instr += 1;
+            INSTRUCTION_STATS(DEFER_CLEAN);
+            CodeEval_Defer(frame);
+            DISPATCH();
+        }
+
+        TARGET(DEFER_PUSH) {
+            frame->instr_ptr = next_instr;
+            next_instr += 1;
+            INSTRUCTION_STATS(DEFER_PUSH);
+            PyObject *value2;
+            PyObject *value1;
+            value2 = stack_pointer[-1];
+            value1 = stack_pointer[-2];
+            // printf("defer_push start\n");
+            if (frame->f_defer_stack == NULL) {
+                frame->f_defer_stack = PyList_New(0);
+            }
+            PyObject *item = PyTuple_Pack(2, value2, value1);
+            if (item == NULL || PyList_Append(frame->f_defer_stack, item) < 0) {
+                Py_XDECREF(item);
+                Py_DECREF(value1);
+                Py_DECREF(value2);
+                goto error;
+            }
+            frame->f_defer_count++;
+            Py_DECREF(item);
+            Py_DECREF(value1);
+            Py_DECREF(value2);
+            stack_pointer += -2;
+            DISPATCH();
+        }
+
         TARGET(DELETE_ATTR) {
             frame->instr_ptr = next_instr;
             next_instr += 1;
@@ -2476,6 +2511,54 @@
             Py_DECREF(owner);
             if (err) goto pop_1_error;
             stack_pointer += -1;
+            DISPATCH();
+        }
+
+        TARGET(DELETE_DEFER) {
+            frame->instr_ptr = next_instr;
+            next_instr += 1;
+            INSTRUCTION_STATS(DELETE_DEFER);
+            PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
+            int err;
+            PyThreadState *ts = PyThreadState_GET();
+            _PyDeferFrame *defer_frame = ts->defer_frame;
+            if (defer_frame == NULL){
+                goto error;
+            }
+            while (true) {
+                PyObject *args_dict = defer_frame->arguments;
+                err = PyDict_Contains(args_dict, name);
+                if (err == -1){
+                    goto error;
+                } else if (err == 1){
+                    err = PyObject_DelItem(args_dict, name);
+                    if (err != 0) {
+                        goto error;
+                    }
+                    break;
+                } else {
+                    if (defer_frame->previous == NULL){
+                        break;
+                    }
+                    defer_frame = defer_frame->previous;
+                }
+            }
+            if (err == 0) {
+                PyObject *ns = LOCALS();
+                if (ns == NULL) {
+                    _PyErr_Format(tstate, PyExc_SystemError,
+                                  "no locals when deleting %R", name);
+                    goto error;
+                }
+                err = PyObject_DelItem(ns, name);
+                // Can't use ERROR_IF here.
+                if (err != 0) {
+                    _PyEval_FormatExcCheckArg(tstate, PyExc_NameError,
+                        NAME_ERROR_MSG,
+                        name);
+                    goto error;
+                }
+            }
             DISPATCH();
         }
 
@@ -4269,6 +4352,54 @@
             DISPATCH();
         }
 
+        TARGET(LOAD_DEFER) {
+            frame->instr_ptr = next_instr;
+            next_instr += 1;
+            INSTRUCTION_STATS(LOAD_DEFER);
+            PyObject *v;
+            PyThreadState *ts = PyThreadState_GET();
+            _PyDeferFrame *defer_frame = ts->defer_frame;
+            if (defer_frame == NULL){
+                goto error;
+            }
+            PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
+            while (true) {
+                PyObject *args_dict = defer_frame->arguments;
+                if (PyDict_GetItemRef(args_dict, name, &v) < 0){
+                    goto error;
+                }
+                if (v != NULL){
+                    break;
+                }
+                if (defer_frame->previous == NULL){
+                    break;
+                }
+                defer_frame = defer_frame->previous;
+            }
+            if (v == NULL){
+                if (PyMapping_GetOptionalItem(LOCALS(), name, &v) < 0) {
+                    goto error;
+                }
+                if (v == NULL) {
+                    if (PyDict_GetItemRef(GLOBALS(), name, &v) < 0) {
+                        goto error;
+                    }
+                    if (v == NULL) {
+                        if (PyMapping_GetOptionalItem(BUILTINS(), name, &v) < 0) {
+                            goto error;
+                        }
+                        if (v == NULL) {
+                            _PyEval_FormatExcCheckArg(tstate, PyExc_NameError,NAME_ERROR_MSG, name);
+                            goto error;
+                        }
+                    }
+                }
+            }
+            stack_pointer[0] = v;
+            stack_pointer += 1;
+            DISPATCH();
+        }
+
         TARGET(LOAD_DEREF) {
             frame->instr_ptr = next_instr;
             next_instr += 1;
@@ -4709,6 +4840,9 @@
             self = stack_pointer[-1];
             class = stack_pointer[-2];
             global_super = stack_pointer[-3];
+            // 수정
+            // fprintf(stderr, "ASSERT FAIL: opcode=%d, oparg=%d\n", opcode, oparg);
+            // fprintf(stderr, "OpName: %s\n", _PyOpcode_OpName[opcode]);
             assert(!(oparg & 1));
             DEOPT_IF(global_super != (PyObject *)&PySuper_Type, LOAD_SUPER_ATTR);
             DEOPT_IF(!PyType_Check(class), LOAD_SUPER_ATTR);
@@ -5623,6 +5757,59 @@
             STAT_INC(STORE_ATTR, hit);
             Py_DECREF(owner);
             stack_pointer += -2;
+            DISPATCH();
+        }
+
+        TARGET(STORE_DEFER) {
+            frame->instr_ptr = next_instr;
+            next_instr += 1;
+            INSTRUCTION_STATS(STORE_DEFER);
+            PyObject *v;
+            v = stack_pointer[-1];
+            PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
+            int err;
+            PyThreadState *ts = PyThreadState_GET();
+            _PyDeferFrame *defer_frame = ts->defer_frame;
+            if (defer_frame == NULL){
+                Py_DECREF(v);
+                if (true) goto pop_1_error;
+            }
+            while (true) {
+                PyObject *args_dict = defer_frame->arguments;
+                err = PyDict_Contains(args_dict, name);
+                if (err == -1){
+                    Py_DECREF(v);
+                    if (true) goto pop_1_error;
+                } else if (err == 1){
+                    err = PyDict_SetItem(args_dict, name, v);
+                    if (err != 0) {
+                        Py_DECREF(v);
+                        if (true) goto pop_1_error;
+                    }
+                    err = 1;
+                    break;
+                } else {
+                    if (defer_frame->previous == NULL){
+                        break;
+                    }
+                    defer_frame = defer_frame->previous;
+                }
+            }
+            if (err == 0) {
+                PyObject *ns = LOCALS();
+                if (ns == NULL) {
+                    _PyErr_Format(tstate, PyExc_SystemError, "no locals found when storing %R", name);
+                    Py_DECREF(v);
+                    if (true) goto pop_1_error;
+                }
+                if (PyDict_CheckExact(ns))
+                err = PyDict_SetItem(ns, name, v);
+                else
+                err = PyObject_SetItem(ns, name, v);
+                Py_DECREF(v);
+                if (err) goto pop_1_error;
+            }
+            stack_pointer += -1;
             DISPATCH();
         }
 

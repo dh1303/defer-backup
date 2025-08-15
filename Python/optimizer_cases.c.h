@@ -3,6 +3,33 @@
 //   Python/optimizer_bytecodes.c
 // Do not edit!
 
+        case _DEFER_PUSH: {
+            stack_pointer += -2;
+            break;
+        }
+
+        case _DEFER_CLEAN: {
+            break;
+        }
+
+        case _LOAD_DEFER: {
+            _Py_UopsSymbol *v;
+            v = sym_new_not_null(ctx);
+            if (v == NULL) goto out_of_space;
+            stack_pointer[0] = v;
+            stack_pointer += 1;
+            break;
+        }
+
+        case _STORE_DEFER: {
+            stack_pointer += -1;
+            break;
+        }
+
+        case _DELETE_DEFER: {
+            break;
+        }
+
         case _NOP: {
             break;
         }

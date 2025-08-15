@@ -17,6 +17,9 @@ extern "C" {
 struct pyruntimestate;
 struct _ceval_runtime_state;
 
+// 수정
+extern void CodeEval_Defer(_PyInterpreterFrame *frame);
+
 // Export for '_lsprof' shared extension
 PyAPI_FUNC(int) _PyEval_SetProfile(PyThreadState *tstate, Py_tracefunc func, PyObject *arg);
 

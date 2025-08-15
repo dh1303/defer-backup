@@ -66,6 +66,11 @@ typedef struct _PyInterpreterFrame {
     PyObject *f_builtins; /* Borrowed reference. Only valid if not on C stack */
     PyObject *f_locals; /* Strong reference, may be NULL. Only valid if not on C stack */
     PyFrameObject *frame_obj; /* Strong reference, may be NULL. Only valid if not on C stack */
+    
+    // 수정
+    PyObject *f_defer_stack;
+    Py_ssize_t f_defer_count;
+
     _Py_CODEUNIT *instr_ptr; /* Instruction currently executing (or about to begin) */
     int stacktop;  /* Offset of TOS from localsplus  */
     uint16_t return_offset;  /* Only relevant during a function call */
@@ -73,6 +78,12 @@ typedef struct _PyInterpreterFrame {
     /* Locals and stack */
     PyObject *localsplus[1];
 } _PyInterpreterFrame;
+
+// 수정
+typedef struct _PyDeferFrame {
+    struct _PyDeferFrame *previous;
+    PyObject *arguments;
+} _PyDeferFrame;
 
 #define _PyInterpreterFrame_LASTI(IF) \
     ((int)((IF)->instr_ptr - _PyCode_CODE(_PyFrame_GetCode(IF))))
@@ -145,6 +156,10 @@ _PyFrame_Initialize(
     frame->instr_ptr = _PyCode_CODE(code);
     frame->return_offset = 0;
     frame->owner = FRAME_OWNED_BY_THREAD;
+
+    // 수정
+    frame->f_defer_stack = NULL; // <- defer 스택 초기화
+    frame->f_defer_count = 0;
 
     for (int i = null_locals_from; i < code->co_nlocalsplus; i++) {
         frame->localsplus[i] = NULL;

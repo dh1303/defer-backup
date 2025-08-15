@@ -134,6 +134,8 @@ enum {
     COMPILER_SCOPE_LAMBDA,
     COMPILER_SCOPE_COMPREHENSION,
     COMPILER_SCOPE_TYPEPARAMS,
+    // 수정
+    COMPILER_SCOPE_DEFER,
 };
 
 
@@ -255,6 +257,8 @@ struct compiler_unit {
 
     int u_nfblocks;
     int u_in_inlined_comp;
+    // 수정
+    Py_ssize_t u_defer_count;
 
     struct fblockinfo u_fblock[CO_MAXBLOCKS];
 
@@ -2118,6 +2122,10 @@ wrap_in_stopiteration_handler(struct compiler *c)
         _PyInstructionSequence_InsertInstruction(
             INSTR_SEQUENCE(c), 0,
             SETUP_CLEANUP, handler.id, NO_LOCATION));
+    // 수정
+    if (c->u->u_defer_count > 0) {
+        ADDOP(c, NO_LOCATION, DEFER_CLEAN);
+    }
 
     ADDOP_LOAD_CONST(c, NO_LOCATION, Py_None);
     ADDOP(c, NO_LOCATION, RETURN_VALUE);
@@ -3239,6 +3247,11 @@ compiler_while(struct compiler *c, stmt_ty s)
 static int
 compiler_return(struct compiler *c, stmt_ty s)
 {
+    // 수정
+    if (c->u->u_defer_count > 0) {
+        ADDOP(c, NO_LOCATION, DEFER_CLEAN);
+    }
+    
     location loc = LOC(s);
     int preserve_tos = ((s->v.Return.value != NULL) &&
                         (s->v.Return.value->kind != Constant_kind));
@@ -4014,6 +4027,64 @@ compiler_assert(struct compiler *c, stmt_ty s)
     return SUCCESS;
 }
 
+// compiler_defer
+
+// 수정
+static int
+compiler_defer(struct compiler *c, stmt_ty s) {
+    location loc = LOC(s);
+    arguments_ty args = s->v.Defer.args;
+
+    _Py_DECLARE_STR(anon_defer, "<defer>");
+    // defer 전용 스코프 생성
+    RETURN_IF_ERROR(
+        !compiler_enter_scope(c, &_Py_STR(anon_defer), COMPILER_SCOPE_DEFER, (void *)s, s->lineno)
+    );
+
+
+    printf("");
+
+    // defer 블록 본문 컴파일
+    VISIT_SEQ_IN_SCOPE(c, stmt, s->v.Defer.body);
+    
+    PyCodeObject *co = optimize_and_assemble(c, 1);
+    if (co == NULL) {
+        return 0;
+    }
+
+    // 스코프 종료
+    compiler_exit_scope(c);
+
+    int n = asdl_seq_LEN(args->args);
+    if (n > 0) {
+        // 1. 값들 stack에 push
+        for (int i = 0; i < n; i++) {
+            arg_ty arg = asdl_seq_GET(args->args, i);
+            compiler_nameop(c, loc, arg->arg, Load);
+        }
+        // 2. 이름 튜플 stack에 push
+        PyObject *keys = PyTuple_New(n);
+        for (int i = 0; i < n; i++) {
+            arg_ty arg = asdl_seq_GET(args->args, i);
+            PyTuple_SET_ITEM(keys, i, Py_NewRef(arg->arg));
+        }
+        ADDOP_LOAD_CONST_NEW(c, loc, keys);
+
+        // 3. dict 생성
+        ADDOP_I(c, loc, BUILD_CONST_KEY_MAP, n);
+    } else {
+        ADDOP_I(c, loc, BUILD_MAP, 0);
+    }
+
+    ADDOP_LOAD_CONST(c, loc, (PyObject*)co);
+
+    // 예약된 defer 블록 실행
+    ADDOP(c, loc, DEFER_PUSH);
+
+    c->u->u_defer_count++;
+    return SUCCESS;
+}
+
 static int
 compiler_stmt_expr(struct compiler *c, location loc, expr_ty value)
 {
@@ -4128,6 +4199,9 @@ compiler_visit_stmt(struct compiler *c, stmt_ty s)
         return compiler_async_with(c, s, 0);
     case AsyncFor_kind:
         return compiler_async_for(c, s);
+    // 수정
+    case Defer_kind:
+        return compiler_defer(c, s);
     }
 
     return SUCCESS;
@@ -4219,7 +4293,8 @@ compiler_nameop(struct compiler *c, location loc,
 {
     int op, scope;
     Py_ssize_t arg;
-    enum { OP_FAST, OP_GLOBAL, OP_DEREF, OP_NAME } optype;
+    // 수정
+    enum { OP_FAST, OP_GLOBAL, OP_DEREF, OP_NAME, OP_DEFER } optype;
 
     PyObject *dict = c->u->u_metadata.u_names;
     PyObject *mangled;
@@ -4238,43 +4313,48 @@ compiler_nameop(struct compiler *c, location loc,
     }
 
     op = 0;
-    optype = OP_NAME;
-    scope = _PyST_GetScope(c->u->u_ste, mangled);
-    switch (scope) {
-    case FREE:
-        dict = c->u->u_metadata.u_freevars;
-        optype = OP_DEREF;
-        break;
-    case CELL:
-        dict = c->u->u_metadata.u_cellvars;
-        optype = OP_DEREF;
-        break;
-    case LOCAL:
-        if (_PyST_IsFunctionLike(c->u->u_ste)) {
-            optype = OP_FAST;
-        }
-        else {
-            PyObject *item;
-            if (PyDict_GetItemRef(c->u->u_metadata.u_fasthidden, mangled,
-                                  &item) < 0) {
-                goto error;
-            }
-            if (item == Py_True) {
+    // 수정
+    if (c->u->u_ste->ste_type == DeferBlock) {
+        optype = OP_DEFER;
+    } else {
+        optype = OP_NAME;
+        scope = _PyST_GetScope(c->u->u_ste, mangled);
+        switch (scope) {
+        case FREE:
+            dict = c->u->u_metadata.u_freevars;
+            optype = OP_DEREF;
+            break;
+        case CELL:
+            dict = c->u->u_metadata.u_cellvars;
+            optype = OP_DEREF;
+            break;
+        case LOCAL:
+            if (_PyST_IsFunctionLike(c->u->u_ste)) {
                 optype = OP_FAST;
             }
-            Py_XDECREF(item);
-        }
-        break;
-    case GLOBAL_IMPLICIT:
-        if (_PyST_IsFunctionLike(c->u->u_ste))
+            else {
+                PyObject *item;
+                if (PyDict_GetItemRef(c->u->u_metadata.u_fasthidden, mangled,
+                                    &item) < 0) {
+                    goto error;
+                }
+                if (item == Py_True) {
+                    optype = OP_FAST;
+                }
+                Py_XDECREF(item);
+            }
+            break;
+        case GLOBAL_IMPLICIT:
+            if (_PyST_IsFunctionLike(c->u->u_ste))
+                optype = OP_GLOBAL;
+            break;
+        case GLOBAL_EXPLICIT:
             optype = OP_GLOBAL;
-        break;
-    case GLOBAL_EXPLICIT:
-        optype = OP_GLOBAL;
-        break;
-    default:
-        /* scope can be 0 */
-        break;
+            break;
+        default:
+            /* scope can be 0 */
+            break;
+        }
     }
 
     /* XXX Leave assert here, but handle __doc__ and the like better */
@@ -4345,6 +4425,14 @@ compiler_nameop(struct compiler *c, location loc,
         case Del: op = DELETE_NAME; break;
         }
         break;
+    // 수정
+    case OP_DEFER:
+        switch (ctx) {
+        case Load: op = LOAD_DEFER; break;
+        case Store: op = STORE_DEFER; break;
+        case Del: op = DELETE_DEFER; break;
+        }
+
     }
 
     assert(op);
@@ -7616,6 +7704,11 @@ add_return_at_end(struct compiler *c, int addNone)
     /* Make sure every instruction stream that falls off the end returns None.
      * This also ensures that no jump target offsets are out of bounds.
      */
+    // 수정
+    if (c->u->u_defer_count > 0) {
+        ADDOP(c, NO_LOCATION, DEFER_CLEAN);
+    }
+
     if (addNone) {
         ADDOP_LOAD_CONST(c, NO_LOCATION, Py_None);
     }
